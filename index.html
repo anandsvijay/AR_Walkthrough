@@ -589,7 +589,7 @@
           bridge.xrGl = gl;
 
           const session = await navigator.xr.requestSession("immersive-ar", {
-            optionalFeatures: ["local-floor", "dom-overlay"],
+            optionalFeatures: ["dom-overlay"],
             domOverlay: { root: overlayRoot }
           });
 
@@ -606,9 +606,9 @@
           });
 
           try {
-            bridge.xrRefSpace = await session.requestReferenceSpace("local-floor");
-          } catch (_) {
             bridge.xrRefSpace = await session.requestReferenceSpace("local");
+          } catch (_) {
+            bridge.xrRefSpace = await session.requestReferenceSpace("local-floor");
           }
 
           session.addEventListener("end", () => {
@@ -624,6 +624,7 @@
           });
 
           bridge.trackingState = 1;
+          bridge.hasPose = false;
           bridge.recenterRequested = true;
           bridge.updateHud();
           session.requestAnimationFrame(onXRFrame);
