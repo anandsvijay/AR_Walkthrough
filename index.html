@@ -13,10 +13,6 @@
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
 
-    #xr-pose-canvas {
-      position: fixed; inset: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none;
-    }
-
     #ar-overlay-root {
       position: fixed; inset: 0; width: 100%; height: 100%; overflow: hidden;
       background: transparent;
@@ -59,15 +55,15 @@
     .hud-btn.active {
       background: rgba(16, 185, 129, 0.85); border-color: rgba(167, 243, 208, 0.6); color: #052e16;
     }
-    .hud-btn.warn {
-      background: rgba(239, 68, 68, 0.78);
+    .hud-btn.accent {
+      background: rgba(14, 165, 233, 0.85); border-color: rgba(186, 230, 253, 0.6); color: #082f49;
     }
 
     #hud-hint {
       position: absolute; bottom: max(14px, env(safe-area-inset-bottom)); right: 14px;
       z-index: 10; pointer-events: none;
       background: rgba(15, 23, 42, 0.6); padding: 6px 10px; border-radius: 8px;
-      font-size: 11px; color: rgba(241, 245, 249, 0.85); max-width: 240px; text-align: right;
+      font-size: 11px; color: rgba(241, 245, 249, 0.85); max-width: 260px; text-align: right;
     }
 
     #thumbstick-zone {
@@ -102,7 +98,10 @@
       margin: 0 0 8px; font-size: 20px; font-weight: 700;
     }
     #start-card p {
-      margin: 0 0 16px; font-size: 13px; line-height: 1.5; color: #cbd5e1;
+      margin: 0 0 12px; font-size: 13px; line-height: 1.5; color: #cbd5e1;
+    }
+    .hint-sub {
+      font-size: 12px !important; color: #94a3b8 !important;
     }
     #loading-bar-wrap {
       width: 100%; height: 8px; border-radius: 999px;
@@ -128,8 +127,6 @@
   </style>
 </head>
 <body>
-  <canvas id="xr-pose-canvas"></canvas>
-
   <div id="ar-overlay-root">
     <video id="camera-video" playsinline muted autoplay></video>
     <canvas id="unity-canvas" tabindex="-1"></canvas>
@@ -139,9 +136,9 @@
         <span id="tracking-badge" class="hud-pill">Initializing...</span>
       </div>
       <div class="hud-group">
+        <button id="btn-enter-ar" class="hud-btn accent" type="button" style="display:none;">Enter AR</button>
         <button id="btn-passthrough" class="hud-btn" type="button">Passthrough: OFF</button>
         <button id="btn-recenter" class="hud-btn" type="button">Recenter</button>
-        <button id="btn-exit-ar" class="hud-btn warn" type="button" style="display:none;">Exit AR</button>
       </div>
     </div>
 
@@ -155,6 +152,7 @@
       <div id="start-card">
         <h1>VR_Walkthrough</h1>
         <p>Full 3D Stylized Forest Walkthrough with 6DoF WebAR tracking. Walk and look around physically, or toggle live AR passthrough anytime.</p>
+        <p class="hint-sub">Android AR: Double-tap for Passthrough &bull; 2-finger tap to Recenter &bull; Back to Exit</p>
         <div id="loading-bar-wrap"><div id="loading-bar-fill"></div></div>
         <div id="status-line">Loading WebGL 2 scene...</div>
         <button id="start-ar-btn" type="button">Enter AR Walkthrough</button>
@@ -167,8 +165,6 @@
 
   <script>
     (function () {
-      const overlayRoot = document.getElementById("ar-overlay-root");
-      const xrPoseCanvas = document.getElementById("xr-pose-canvas");
       const unityCanvas = document.getElementById("unity-canvas");
       const cameraVideo = document.getElementById("camera-video");
       const startScreen = document.getElementById("start-screen");
@@ -178,9 +174,9 @@
       const secureWarning = document.getElementById("secure-warning");
       const hudTop = document.getElementById("hud-top");
       const trackingBadge = document.getElementById("tracking-badge");
+      const btnEnterAr = document.getElementById("btn-enter-ar");
       const btnPassthrough = document.getElementById("btn-passthrough");
       const btnRecenter = document.getElementById("btn-recenter");
-      const btnExitAr = document.getElementById("btn-exit-ar");
       const thumbZone = document.getElementById("thumbstick-zone");
       const thumbKnob = document.getElementById("thumbstick-knob");
       const hudHint = document.getElementById("hud-hint");
@@ -190,10 +186,26 @@
         secureWarning.style.display = "block";
       }
 
-      // Stop WebXR from firing select events when tapping DOM HUD controls.
-      [btnPassthrough, btnRecenter, btnExitAr, thumbZone, startBtn].forEach((el) => {
-        el.addEventListener("beforexrselect", (ev) => ev.preventDefault());
-      });
+      let unityInstance = null;
+      let arSupported = false;
+
+      function updateStartButtonLabel() {
+        if (arSupported) {
+          startBtn.textContent = "Enter WebXR 6DoF Walkthrough";
+          btnEnterAr.style.display = "inline-block";
+        } else if (isMobile) {
+          startBtn.textContent = "Enter AR Walkthrough";
+          btnEnterAr.style.display = "none";
+        } else {
+          startBtn.textContent = "Start Desktop Preview";
+          btnEnterAr.style.display = "none";
+        }
+      }
+
+      document.addEventListener("onARSupportedCheck", function (event) {
+        arSupported = !!(event && event.detail && event.detail.supported);
+        updateStartButtonLabel();
+      }, false);
 
       const bridge = {
         trackingState: 0, // 0=Idle/Desktop, 1=WebXR6DoF, 2=MobileIMUStep, 3=Error
@@ -204,16 +216,20 @@
         moveX: 0, moveY: 0,
         passthrough: false,
         recenterRequested: false,
-        xrSession: null,
-        xrRefSpace: null,
-        xrGl: null,
         videoStream: null,
         imuActive: false,
+        relSensor: null,
         stepPosX: 0,
         stepPosZ: 0,
+        stepVelX: 0,
+        stepVelZ: 0,
+        stepImpulseTimeRemaining: 0,
         lastStepMs: 0,
         gravityMag: 9.81,
-        prevFilteredAccel: 0,
+        smoothedLinearAccel: 0,
+        prevSmoothedAccel: 0,
+        lastStepLoopMs: 0,
+        stepLoopRunning: false,
 
         init: function () {
           this.updateHud();
@@ -221,7 +237,8 @@
 
         setPassthrough: async function (enabled) {
           this.passthrough = !!enabled;
-          if (!this.xrSession) {
+          const inWebXR = !!(unityInstance && unityInstance.Module && unityInstance.Module.WebXR && unityInstance.Module.WebXR.xrSession && unityInstance.Module.WebXR.xrSession.isInSession);
+          if (!inWebXR) {
             if (this.passthrough) {
               await this.startCameraVideo();
             } else {
@@ -267,16 +284,13 @@
         updateHud: function () {
           btnPassthrough.textContent = this.passthrough ? "Passthrough: ON" : "Passthrough: OFF";
           btnPassthrough.classList.toggle("active", this.passthrough);
-          btnExitAr.style.display = this.xrSession ? "inline-block" : "none";
 
-          if (this.trackingState === 1) {
-            trackingBadge.textContent = "WebXR 6DoF";
-          } else if (this.trackingState === 2) {
-            trackingBadge.textContent = "iOS/Mobile 6DoF (IMU+Step)";
+          if (this.trackingState === 2) {
+            trackingBadge.textContent = this.relSensor ? "Mobile 6DoF (Sensor+Step)" : "iOS Motion + Step";
           } else if (this.trackingState === 3) {
-            trackingBadge.textContent = "Tracking Fallback";
+            trackingBadge.textContent = "Touch Fallback";
           } else {
-            trackingBadge.textContent = isMobile ? "Touch / Ready" : "Desktop Preview";
+            trackingBadge.textContent = arSupported ? "WebXR Ready" : (isMobile ? "Touch / Ready" : "Desktop Preview");
           }
         }
       };
@@ -324,9 +338,7 @@
       });
       thumbZone.addEventListener("pointercancel", resetStick);
 
-      // --- IMU Quaternion Math (iOS / Non-WebXR Mobile) ---
-      // Matches Three.js DeviceOrientationControls YXZ Euler -> Right-Handed Camera Quat,
-      // then converts Right-Handed -> Unity Left-Handed (-qx, -qy, qz, qw).
+      // --- IMU Quaternion Math (iOS / Non-ARCore Mobile Fallback) ---
       function quatMultiply(a, b) {
         return [
           a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
@@ -354,33 +366,27 @@
         return [ax * s, ay * s, az * s, Math.cos(half)];
       }
 
-      const deg2rad = Math.PI / 180;
-      const qMinusHalfPiX = [-Math.SQRT1_2, 0, 0, Math.SQRT1_2];
-
       function isFinitePose(px, py, pz, rx, ry, rz, rw) {
         return Number.isFinite(px) && Number.isFinite(py) && Number.isFinite(pz) &&
                Number.isFinite(rx) && Number.isFinite(ry) && Number.isFinite(rz) && Number.isFinite(rw) &&
                (rx * rx + ry * ry + rz * rz + rw * rw) > 1e-6;
       }
 
-      function onDeviceOrientation(ev) {
-        if (ev.alpha == null || ev.beta == null || ev.gamma == null) return;
-        const alpha = ev.alpha * deg2rad;
-        const beta = ev.beta * deg2rad;
-        const gamma = ev.gamma * deg2rad;
-        const screenAngle = ((screen.orientation && screen.orientation.angle) || window.orientation || 0) * deg2rad;
+      const deg2rad = Math.PI / 180;
+      const qMinusHalfPiX = [-Math.SQRT1_2, 0, 0, Math.SQRT1_2];
 
-        const qEuler = quatFromYXZ(beta, alpha, -gamma);
+      function applyRightHandedQuat(qRh) {
+        const screenAngle = ((screen.orientation && screen.orientation.angle) || window.orientation || 0) * deg2rad;
         const qScreen = quatFromAxisAngle(0, 0, 1, -screenAngle);
-        const qRh = quatMultiply(quatMultiply(qEuler, qMinusHalfPiX), qScreen);
+        const qFinal = quatMultiply(quatMultiply(qRh, qMinusHalfPiX), qScreen);
 
         const px = bridge.stepPosX;
         const py = 0;
         const pz = bridge.stepPosZ;
-        const rx = -qRh[0];
-        const ry = -qRh[1];
-        const rz = qRh[2];
-        const rw = qRh[3];
+        const rx = -qFinal[0];
+        const ry = -qFinal[1];
+        const rz = qFinal[2];
+        const rw = qFinal[3];
         if (!isFinitePose(px, py, pz, rx, ry, rz, rw)) return;
 
         bridge.rotX = rx;
@@ -394,14 +400,47 @@
         bridge.hasPose = true;
       }
 
-      // Simple accelerometer step detector for physical walking on iOS Safari
+      function onDeviceOrientation(ev) {
+        if (ev.alpha == null || ev.beta == null || ev.gamma == null) return;
+        const alpha = ev.alpha * deg2rad;
+        const beta = ev.beta * deg2rad;
+        const gamma = ev.gamma * deg2rad;
+        const qEuler = quatFromYXZ(beta, alpha, -gamma);
+        applyRightHandedQuat(qEuler);
+      }
+
+      function stepMotionLoop(now) {
+        if (!bridge.imuActive) {
+          bridge.stepLoopRunning = false;
+          return;
+        }
+        requestAnimationFrame(stepMotionLoop);
+
+        if (bridge.lastStepLoopMs === 0) {
+          bridge.lastStepLoopMs = now;
+          return;
+        }
+        const dt = Math.min(0.05, Math.max(0.001, (now - bridge.lastStepLoopMs) * 0.001));
+        bridge.lastStepLoopMs = now;
+
+        if (bridge.stepImpulseTimeRemaining > 0) {
+          const stepDt = Math.min(dt, bridge.stepImpulseTimeRemaining);
+          bridge.stepPosX += bridge.stepVelX * stepDt;
+          bridge.stepPosZ += bridge.stepVelZ * stepDt;
+          bridge.stepImpulseTimeRemaining -= stepDt;
+          bridge.posX = bridge.stepPosX;
+          bridge.posZ = bridge.stepPosZ;
+        }
+      }
+
+      // Smoothed accelerometer step detector with velocity easing (avoids sudden step pops)
       function onDeviceMotion(ev) {
         const hasLinear = ev.acceleration &&
           (ev.acceleration.x != null || ev.acceleration.y != null || ev.acceleration.z != null);
-        let linearMag = 0;
+        let rawLinear = 0;
 
         if (hasLinear) {
-          linearMag = Math.hypot(
+          rawLinear = Math.hypot(
             ev.acceleration.x || 0,
             ev.acceleration.y || 0,
             ev.acceleration.z || 0
@@ -410,28 +449,52 @@
           const accG = ev.accelerationIncludingGravity;
           const mag = Math.hypot(accG.x || 0, accG.y || 0, accG.z || 0);
           bridge.gravityMag = bridge.gravityMag * 0.92 + mag * 0.08;
-          linearMag = Math.abs(mag - bridge.gravityMag);
+          rawLinear = Math.abs(mag - bridge.gravityMag);
         } else {
           return;
         }
 
-        if (!Number.isFinite(linearMag)) return;
+        if (!Number.isFinite(rawLinear)) return;
 
+        bridge.smoothedLinearAccel = bridge.smoothedLinearAccel * 0.7 + rawLinear * 0.3;
         const now = performance.now();
-        if (linearMag > 1.35 && bridge.prevFilteredAccel <= 1.35 && (now - bridge.lastStepMs) > 340) {
+        const threshold = 2.0;
+
+        if (bridge.smoothedLinearAccel > threshold && bridge.prevSmoothedAccel <= threshold && (now - bridge.lastStepMs) > 380) {
           bridge.lastStepMs = now;
-          // Advance 0.65m along current camera horizontal forward in Unity coords
           const qx = bridge.rotX, qy = bridge.rotY, qz = bridge.rotZ, qw = bridge.rotW;
           const fwdX = 2 * (qx * qz + qw * qy);
           const fwdZ = 1 - 2 * (qx * qx + qy * qy);
           const len = Math.hypot(fwdX, fwdZ);
           if (len > 0.001 && Number.isFinite(len)) {
-            const stride = 0.65;
-            bridge.stepPosX += (fwdX / len) * stride;
-            bridge.stepPosZ += (fwdZ / len) * stride;
+            const strideDuration = 0.35;
+            const strideSpeed = 0.65 / strideDuration;
+            bridge.stepVelX = (fwdX / len) * strideSpeed;
+            bridge.stepVelZ = (fwdZ / len) * strideSpeed;
+            bridge.stepImpulseTimeRemaining = strideDuration;
           }
         }
-        bridge.prevFilteredAccel = linearMag;
+        bridge.prevSmoothedAccel = bridge.smoothedLinearAccel;
+      }
+
+      async function tryStartRelativeOrientationSensor() {
+        if (typeof RelativeOrientationSensor === "undefined") return false;
+        try {
+          const sensor = new RelativeOrientationSensor({ frequency: 60, referenceFrame: "device" });
+          sensor.addEventListener("reading", () => {
+            if (sensor.quaternion && sensor.quaternion.length === 4) {
+              applyRightHandedQuat(sensor.quaternion);
+            }
+          });
+          sensor.addEventListener("error", () => {
+            bridge.relSensor = null;
+          });
+          sensor.start();
+          bridge.relSensor = sensor;
+          return true;
+        } catch (err) {
+          return false;
+        }
       }
 
       async function startImuFallback() {
@@ -451,108 +514,22 @@
           console.warn("Motion permission error:", err);
         }
 
-        if (!bridge.imuActive) {
+        const relOk = await tryStartRelativeOrientationSensor();
+        if (!relOk && !bridge.imuActive) {
           window.addEventListener("deviceorientation", onDeviceOrientation, true);
+        }
+        if (!bridge.imuActive) {
           window.addEventListener("devicemotion", onDeviceMotion, true);
           bridge.imuActive = true;
+        }
+        if (!bridge.stepLoopRunning) {
+          bridge.stepLoopRunning = true;
+          bridge.lastStepLoopMs = 0;
+          requestAnimationFrame(stepMotionLoop);
         }
         bridge.trackingState = 2;
         bridge.updateHud();
         return true;
-      }
-
-      // --- WebXR 6DoF (Android Chrome ARCore) ---
-      function onXRFrame(time, frame) {
-        const session = frame.session;
-        session.requestAnimationFrame(onXRFrame);
-
-        const gl = bridge.xrGl;
-        const layer = session.renderState.baseLayer;
-        if (gl && layer) {
-          gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
-          gl.clearColor(0, 0, 0, 0);
-          gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-        }
-
-        if (!bridge.xrRefSpace) return;
-        const pose = frame.getViewerPose(bridge.xrRefSpace);
-        if (!pose) return;
-
-        const p = pose.transform.position;
-        const o = pose.transform.orientation;
-        const px = p.x, py = p.y, pz = -p.z;
-        const rx = -o.x, ry = -o.y, rz = o.z, rw = o.w;
-        if (!isFinitePose(px, py, pz, rx, ry, rz, rw)) return;
-
-        bridge.posX = px;
-        bridge.posY = py;
-        bridge.posZ = pz;
-        bridge.rotX = rx;
-        bridge.rotY = ry;
-        bridge.rotZ = rz;
-        bridge.rotW = rw;
-
-        if (pose.views && pose.views.length > 0) {
-          const m = pose.views[0].projectionMatrix;
-          if (m && m[5] > 0.001) {
-            const fov = (2.0 * Math.atan(1.0 / m[5]) * 180.0) / Math.PI;
-            if (Number.isFinite(fov)) bridge.fov = fov;
-          }
-        }
-        bridge.hasPose = true;
-      }
-
-      async function tryStartWebXR() {
-        if (!navigator.xr) return false;
-        let supported = false;
-        try {
-          supported = await navigator.xr.isSessionSupported("immersive-ar");
-        } catch (e) {
-          supported = false;
-        }
-        if (!supported) return false;
-
-        try {
-          const gl = xrPoseCanvas.getContext("webgl2", { alpha: true, xrCompatible: true }) ||
-                     xrPoseCanvas.getContext("webgl", { alpha: true, xrCompatible: true });
-          if (!gl) return false;
-          if (gl.makeXRCompatible) await gl.makeXRCompatible();
-          bridge.xrGl = gl;
-
-          const session = await navigator.xr.requestSession("immersive-ar", {
-            optionalFeatures: ["local-floor", "dom-overlay"],
-            domOverlay: { root: overlayRoot }
-          });
-
-          bridge.xrSession = session;
-          bridge.stopCameraVideo();
-          await session.updateRenderState({
-            baseLayer: new XRWebGLLayer(session, gl)
-          });
-
-          try {
-            bridge.xrRefSpace = await session.requestReferenceSpace("local-floor");
-          } catch (_) {
-            bridge.xrRefSpace = await session.requestReferenceSpace("local");
-          }
-
-          session.addEventListener("end", () => {
-            bridge.xrSession = null;
-            bridge.xrRefSpace = null;
-            bridge.hasPose = false;
-            bridge.trackingState = 0;
-            bridge.updateHud();
-          });
-
-          bridge.trackingState = 1;
-          bridge.recenterRequested = true;
-          bridge.updateHud();
-          session.requestAnimationFrame(onXRFrame);
-          return true;
-        } catch (err) {
-          console.warn("WebXR start failed, falling back to IMU:", err);
-          return false;
-        }
       }
 
       // --- UI Actions ---
@@ -563,12 +540,13 @@
       btnRecenter.addEventListener("click", () => {
         bridge.stepPosX = 0;
         bridge.stepPosZ = 0;
+        bridge.stepImpulseTimeRemaining = 0;
         bridge.recenterRequested = true;
       });
 
-      btnExitAr.addEventListener("click", async () => {
-        if (bridge.xrSession) {
-          await bridge.xrSession.end().catch(() => {});
+      btnEnterAr.addEventListener("click", () => {
+        if (arSupported && unityInstance && unityInstance.Module && unityInstance.Module.WebXR) {
+          unityInstance.Module.WebXR.toggleAR();
         }
       });
 
@@ -577,12 +555,14 @@
         startScreen.style.display = "none";
         hudTop.style.display = "flex";
         hudHint.style.display = "block";
-        if (isMobile) {
+
+        if (arSupported && unityInstance && unityInstance.Module && unityInstance.Module.WebXR) {
+          hudHint.textContent = "Double-tap: Passthrough | 2-finger tap: Recenter";
+          bridge.updateHud();
+          unityInstance.Module.WebXR.toggleAR();
+        } else if (isMobile) {
           thumbZone.style.display = "flex";
-          const xrOk = await tryStartWebXR();
-          if (!xrOk) {
-            await startImuFallback();
-          }
+          await startImuFallback();
         } else {
           bridge.trackingState = 0;
           hudHint.textContent = "WASD: Walk | Drag: Look | R: Recenter | P: Passthrough";
@@ -590,7 +570,7 @@
         }
       });
 
-      // --- Unity WebGL 2 Boot ---
+      // --- Unity WebGL 2 Boot (with WebXR Polyfill Hook) ---
       const buildUrl = "Build";
       const loaderUrl = buildUrl + "/V1.loader.js";
       const config = {
@@ -617,8 +597,10 @@
       script.onload = () => {
         createUnityInstance(unityCanvas, config, (progress) => {
           loadingFill.style.width = Math.round(progress * 100) + "%";
-        }).then(() => {
+        }).then((instance) => {
+          unityInstance = instance;
           statusLine.textContent = "Ready";
+          updateStartButtonLabel();
           startBtn.style.display = "block";
         }).catch((msg) => {
           statusLine.textContent = "Load error: " + msg;
