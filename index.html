@@ -197,6 +197,7 @@
 
       const bridge = {
         trackingState: 0, // 0=Idle/Desktop, 1=WebXR6DoF, 2=MobileIMUStep, 3=Error
+        userStarted: false,
         hasPose: false,
         posX: 0, posY: 0, posZ: 0,
         rotX: 0, rotY: 0, rotZ: 0, rotW: 1,
@@ -654,6 +655,7 @@
       });
 
       startBtn.addEventListener("click", async () => {
+        bridge.userStarted = true;
         startBtn.disabled = true;
         startScreen.style.display = "none";
         hudTop.style.display = "flex";
