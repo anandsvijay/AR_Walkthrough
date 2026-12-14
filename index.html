@@ -357,6 +357,12 @@
       const deg2rad = Math.PI / 180;
       const qMinusHalfPiX = [-Math.SQRT1_2, 0, 0, Math.SQRT1_2];
 
+      function isFinitePose(px, py, pz, rx, ry, rz, rw) {
+        return Number.isFinite(px) && Number.isFinite(py) && Number.isFinite(pz) &&
+               Number.isFinite(rx) && Number.isFinite(ry) && Number.isFinite(rz) && Number.isFinite(rw) &&
+               (rx * rx + ry * ry + rz * rz + rw * rw) > 1e-6;
+      }
+
       function onDeviceOrientation(ev) {
         if (ev.alpha == null || ev.beta == null || ev.gamma == null) return;
         const alpha = ev.alpha * deg2rad;
@@ -368,31 +374,49 @@
         const qScreen = quatFromAxisAngle(0, 0, 1, -screenAngle);
         const qRh = quatMultiply(quatMultiply(qEuler, qMinusHalfPiX), qScreen);
 
-        bridge.rotX = -qRh[0];
-        bridge.rotY = -qRh[1];
-        bridge.rotZ = qRh[2];
-        bridge.rotW = qRh[3];
-        bridge.posX = bridge.stepPosX;
-        bridge.posY = 0;
-        bridge.posZ = bridge.stepPosZ;
+        const px = bridge.stepPosX;
+        const py = 0;
+        const pz = bridge.stepPosZ;
+        const rx = -qRh[0];
+        const ry = -qRh[1];
+        const rz = qRh[2];
+        const rw = qRh[3];
+        if (!isFinitePose(px, py, pz, rx, ry, rz, rw)) return;
+
+        bridge.rotX = rx;
+        bridge.rotY = ry;
+        bridge.rotZ = rz;
+        bridge.rotW = rw;
+        bridge.posX = px;
+        bridge.posY = py;
+        bridge.posZ = pz;
         bridge.fov = 60;
         bridge.hasPose = true;
       }
 
       // Simple accelerometer step detector for physical walking on iOS Safari
       function onDeviceMotion(ev) {
-        const acc = ev.accelerationIncludingGravity || ev.acceleration;
-        if (!acc) return;
-        const x = acc.x || 0, y = acc.y || 0, z = acc.z || 0;
-        const mag = Math.hypot(x, y, z);
+        const hasLinear = ev.acceleration &&
+          (ev.acceleration.x != null || ev.acceleration.y != null || ev.acceleration.z != null);
+        let linearMag = 0;
 
-        if (ev.accelerationIncludingGravity && !ev.acceleration) {
+        if (hasLinear) {
+          linearMag = Math.hypot(
+            ev.acceleration.x || 0,
+            ev.acceleration.y || 0,
+            ev.acceleration.z || 0
+          );
+        } else if (ev.accelerationIncludingGravity) {
+          const accG = ev.accelerationIncludingGravity;
+          const mag = Math.hypot(accG.x || 0, accG.y || 0, accG.z || 0);
           bridge.gravityMag = bridge.gravityMag * 0.92 + mag * 0.08;
+          linearMag = Math.abs(mag - bridge.gravityMag);
         } else {
-          bridge.gravityMag = 0;
+          return;
         }
 
-        const linearMag = Math.abs(mag - bridge.gravityMag);
+        if (!Number.isFinite(linearMag)) return;
+
         const now = performance.now();
         if (linearMag > 1.35 && bridge.prevFilteredAccel <= 1.35 && (now - bridge.lastStepMs) > 340) {
           bridge.lastStepMs = now;
@@ -401,7 +425,7 @@
           const fwdX = 2 * (qx * qz + qw * qy);
           const fwdZ = 1 - 2 * (qx * qx + qy * qy);
           const len = Math.hypot(fwdX, fwdZ);
-          if (len > 0.001) {
+          if (len > 0.001 && Number.isFinite(len)) {
             const stride = 0.65;
             bridge.stepPosX += (fwdX / len) * stride;
             bridge.stepPosZ += (fwdZ / len) * stride;
@@ -456,18 +480,23 @@
 
         const p = pose.transform.position;
         const o = pose.transform.orientation;
-        bridge.posX = p.x;
-        bridge.posY = p.y;
-        bridge.posZ = -p.z;
-        bridge.rotX = -o.x;
-        bridge.rotY = -o.y;
-        bridge.rotZ = o.z;
-        bridge.rotW = o.w;
+        const px = p.x, py = p.y, pz = -p.z;
+        const rx = -o.x, ry = -o.y, rz = o.z, rw = o.w;
+        if (!isFinitePose(px, py, pz, rx, ry, rz, rw)) return;
+
+        bridge.posX = px;
+        bridge.posY = py;
+        bridge.posZ = pz;
+        bridge.rotX = rx;
+        bridge.rotY = ry;
+        bridge.rotZ = rz;
+        bridge.rotW = rw;
 
         if (pose.views && pose.views.length > 0) {
           const m = pose.views[0].projectionMatrix;
           if (m && m[5] > 0.001) {
-            bridge.fov = (2.0 * Math.atan(1.0 / m[5]) * 180.0) / Math.PI;
+            const fov = (2.0 * Math.atan(1.0 / m[5]) * 180.0) / Math.PI;
+            if (Number.isFinite(fov)) bridge.fov = fov;
           }
         }
         bridge.hasPose = true;
