@@ -13,6 +13,10 @@
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
 
+    #xr-pose-canvas {
+      position: fixed; inset: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none;
+    }
+
     #ar-overlay-root {
       position: fixed; inset: 0; width: 100%; height: 100%; overflow: hidden;
       background: transparent;
@@ -55,8 +59,8 @@
     .hud-btn.active {
       background: rgba(16, 185, 129, 0.85); border-color: rgba(167, 243, 208, 0.6); color: #052e16;
     }
-    .hud-btn.accent {
-      background: rgba(14, 165, 233, 0.85); border-color: rgba(186, 230, 253, 0.6); color: #082f49;
+    .hud-btn.warn {
+      background: rgba(239, 68, 68, 0.85); border-color: rgba(254, 202, 202, 0.6);
     }
 
     #hud-hint {
@@ -98,10 +102,7 @@
       margin: 0 0 8px; font-size: 20px; font-weight: 700;
     }
     #start-card p {
-      margin: 0 0 12px; font-size: 13px; line-height: 1.5; color: #cbd5e1;
-    }
-    .hint-sub {
-      font-size: 12px !important; color: #94a3b8 !important;
+      margin: 0 0 18px; font-size: 13px; line-height: 1.5; color: #cbd5e1;
     }
     #loading-bar-wrap {
       width: 100%; height: 8px; border-radius: 999px;
@@ -127,6 +128,8 @@
   </style>
 </head>
 <body>
+  <canvas id="xr-pose-canvas"></canvas>
+
   <div id="ar-overlay-root">
     <video id="camera-video" playsinline muted autoplay></video>
     <canvas id="unity-canvas" tabindex="-1"></canvas>
@@ -136,9 +139,9 @@
         <span id="tracking-badge" class="hud-pill">Initializing...</span>
       </div>
       <div class="hud-group">
-        <button id="btn-enter-ar" class="hud-btn accent" type="button" style="display:none;">Enter AR</button>
         <button id="btn-passthrough" class="hud-btn" type="button">Passthrough: OFF</button>
         <button id="btn-recenter" class="hud-btn" type="button">Recenter</button>
+        <button id="btn-exit-ar" class="hud-btn warn" type="button" style="display:none;">Exit AR</button>
       </div>
     </div>
 
@@ -146,13 +149,12 @@
       <div id="thumbstick-knob"></div>
     </div>
 
-    <div id="hud-hint" style="display:none;">Walk &amp; turn physically, or use stick</div>
+    <div id="hud-hint" style="display:none;">Walk physically to explore</div>
 
     <div id="start-screen">
       <div id="start-card">
         <h1>VR_Walkthrough</h1>
-        <p>Full 3D Stylized Forest Walkthrough with 6DoF WebAR tracking. Walk and look around physically, or toggle live AR passthrough anytime.</p>
-        <p class="hint-sub">Android AR: Double-tap for Passthrough &bull; 2-finger tap to Recenter &bull; Back to Exit</p>
+        <p>Full 3D Stylized Forest Walkthrough with 6DoF AR tracking. Look and walk around physically, or toggle live AR passthrough anytime.</p>
         <div id="loading-bar-wrap"><div id="loading-bar-fill"></div></div>
         <div id="status-line">Loading WebGL 2 scene...</div>
         <button id="start-ar-btn" type="button">Enter AR Walkthrough</button>
@@ -165,6 +167,8 @@
 
   <script>
     (function () {
+      const overlayRoot = document.getElementById("ar-overlay-root");
+      const xrPoseCanvas = document.getElementById("xr-pose-canvas");
       const unityCanvas = document.getElementById("unity-canvas");
       const cameraVideo = document.getElementById("camera-video");
       const startScreen = document.getElementById("start-screen");
@@ -174,9 +178,9 @@
       const secureWarning = document.getElementById("secure-warning");
       const hudTop = document.getElementById("hud-top");
       const trackingBadge = document.getElementById("tracking-badge");
-      const btnEnterAr = document.getElementById("btn-enter-ar");
       const btnPassthrough = document.getElementById("btn-passthrough");
       const btnRecenter = document.getElementById("btn-recenter");
+      const btnExitAr = document.getElementById("btn-exit-ar");
       const thumbZone = document.getElementById("thumbstick-zone");
       const thumbKnob = document.getElementById("thumbstick-knob");
       const hudHint = document.getElementById("hud-hint");
@@ -186,26 +190,10 @@
         secureWarning.style.display = "block";
       }
 
-      let unityInstance = null;
-      let arSupported = false;
-
-      function updateStartButtonLabel() {
-        if (arSupported) {
-          startBtn.textContent = "Enter WebXR 6DoF Walkthrough";
-          btnEnterAr.style.display = "inline-block";
-        } else if (isMobile) {
-          startBtn.textContent = "Enter AR Walkthrough";
-          btnEnterAr.style.display = "none";
-        } else {
-          startBtn.textContent = "Start Desktop Preview";
-          btnEnterAr.style.display = "none";
-        }
-      }
-
-      document.addEventListener("onARSupportedCheck", function (event) {
-        arSupported = !!(event && event.detail && event.detail.supported);
-        updateStartButtonLabel();
-      }, false);
+      // Stop WebXR from firing select events when tapping DOM HUD controls.
+      [btnPassthrough, btnRecenter, btnExitAr, thumbZone, startBtn].forEach((el) => {
+        el.addEventListener("beforexrselect", (ev) => ev.preventDefault());
+      });
 
       const bridge = {
         trackingState: 0, // 0=Idle/Desktop, 1=WebXR6DoF, 2=MobileIMUStep, 3=Error
@@ -216,6 +204,9 @@
         moveX: 0, moveY: 0,
         passthrough: false,
         recenterRequested: false,
+        xrSession: null,
+        xrRefSpace: null,
+        xrGl: null,
         videoStream: null,
         imuActive: false,
         relSensor: null,
@@ -237,8 +228,7 @@
 
         setPassthrough: async function (enabled) {
           this.passthrough = !!enabled;
-          const inWebXR = !!(unityInstance && unityInstance.Module && unityInstance.Module.WebXR && unityInstance.Module.WebXR.xrSession && unityInstance.Module.WebXR.xrSession.isInSession);
-          if (!inWebXR) {
+          if (!this.xrSession) {
             if (this.passthrough) {
               await this.startCameraVideo();
             } else {
@@ -284,13 +274,16 @@
         updateHud: function () {
           btnPassthrough.textContent = this.passthrough ? "Passthrough: ON" : "Passthrough: OFF";
           btnPassthrough.classList.toggle("active", this.passthrough);
+          btnExitAr.style.display = this.xrSession ? "inline-block" : "none";
 
-          if (this.trackingState === 2) {
+          if (this.trackingState === 1) {
+            trackingBadge.textContent = "WebXR 6DoF";
+          } else if (this.trackingState === 2) {
             trackingBadge.textContent = this.relSensor ? "Mobile 6DoF (Sensor+Step)" : "iOS Motion + Step";
           } else if (this.trackingState === 3) {
             trackingBadge.textContent = "Touch Fallback";
           } else {
-            trackingBadge.textContent = arSupported ? "WebXR Ready" : (isMobile ? "Touch / Ready" : "Desktop Preview");
+            trackingBadge.textContent = isMobile ? "Touch / Ready" : "Desktop Preview";
           }
         }
       };
@@ -338,7 +331,7 @@
       });
       thumbZone.addEventListener("pointercancel", resetStick);
 
-      // --- IMU Quaternion Math (iOS / Non-ARCore Mobile Fallback) ---
+      // --- IMU Quaternion Math (iOS / Non-ARCore Fallback) ---
       function quatMultiply(a, b) {
         return [
           a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
@@ -401,6 +394,7 @@
       }
 
       function onDeviceOrientation(ev) {
+        if (bridge.xrSession) return;
         if (ev.alpha == null || ev.beta == null || ev.gamma == null) return;
         const alpha = ev.alpha * deg2rad;
         const beta = ev.beta * deg2rad;
@@ -410,7 +404,7 @@
       }
 
       function stepMotionLoop(now) {
-        if (!bridge.imuActive) {
+        if (!bridge.imuActive || bridge.xrSession) {
           bridge.stepLoopRunning = false;
           return;
         }
@@ -433,8 +427,8 @@
         }
       }
 
-      // Smoothed accelerometer step detector with velocity easing (avoids sudden step pops)
       function onDeviceMotion(ev) {
+        if (bridge.xrSession) return;
         const hasLinear = ev.acceleration &&
           (ev.acceleration.x != null || ev.acceleration.y != null || ev.acceleration.z != null);
         let rawLinear = 0;
@@ -482,7 +476,7 @@
         try {
           const sensor = new RelativeOrientationSensor({ frequency: 60, referenceFrame: "device" });
           sensor.addEventListener("reading", () => {
-            if (sensor.quaternion && sensor.quaternion.length === 4) {
+            if (!bridge.xrSession && sensor.quaternion && sensor.quaternion.length === 4) {
               applyRightHandedQuat(sensor.quaternion);
             }
           });
@@ -532,6 +526,114 @@
         return true;
       }
 
+      // --- WebXR 6DoF via dom-overlay (Android Chrome ARCore) ---
+      function onXRFrame(time, frame) {
+        const session = frame.session;
+        if (!session || bridge.xrSession !== session) return;
+        session.requestAnimationFrame(onXRFrame);
+
+        const gl = bridge.xrGl;
+        const layer = session.renderState.baseLayer;
+        if (gl && layer) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+          gl.clearColor(0, 0, 0, 0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+        }
+
+        if (!bridge.xrRefSpace) return;
+        const pose = frame.getViewerPose(bridge.xrRefSpace);
+        if (!pose) return;
+
+        const hasView = pose.views && pose.views.length > 0;
+        const tr = hasView ? pose.views[0].transform : pose.transform;
+        const p = tr.position;
+        const o = tr.orientation;
+
+        const px = p.x, py = p.y, pz = -p.z;
+        const rx = -o.x, ry = -o.y, rz = o.z, rw = o.w;
+        if (!isFinitePose(px, py, pz, rx, ry, rz, rw)) return;
+
+        bridge.posX = px;
+        bridge.posY = py;
+        bridge.posZ = pz;
+        bridge.rotX = rx;
+        bridge.rotY = ry;
+        bridge.rotZ = rz;
+        bridge.rotW = rw;
+
+        if (hasView) {
+          const m = pose.views[0].projectionMatrix;
+          if (m && m[5] > 0.001) {
+            const fov = (2.0 * Math.atan(1.0 / m[5]) * 180.0) / Math.PI;
+            if (Number.isFinite(fov)) bridge.fov = fov;
+          }
+        }
+        bridge.hasPose = true;
+      }
+
+      async function tryStartWebXR() {
+        if (!navigator.xr) return false;
+        let supported = false;
+        try {
+          supported = await navigator.xr.isSessionSupported("immersive-ar");
+        } catch (e) {
+          supported = false;
+        }
+        if (!supported) return false;
+
+        try {
+          const gl = xrPoseCanvas.getContext("webgl2", { alpha: true, antialias: false, xrCompatible: true }) ||
+                     xrPoseCanvas.getContext("webgl", { alpha: true, antialias: false, xrCompatible: true });
+          if (!gl) return false;
+          if (gl.makeXRCompatible) await gl.makeXRCompatible();
+          bridge.xrGl = gl;
+
+          const session = await navigator.xr.requestSession("immersive-ar", {
+            optionalFeatures: ["local-floor", "dom-overlay"],
+            domOverlay: { root: overlayRoot }
+          });
+
+          bridge.xrSession = session;
+          bridge.stopCameraVideo();
+          await session.updateRenderState({
+            baseLayer: new XRWebGLLayer(session, gl, {
+              alpha: true,
+              antialias: false,
+              depth: false,
+              stencil: false,
+              framebufferScaleFactor: 0.25
+            })
+          });
+
+          try {
+            bridge.xrRefSpace = await session.requestReferenceSpace("local-floor");
+          } catch (_) {
+            bridge.xrRefSpace = await session.requestReferenceSpace("local");
+          }
+
+          session.addEventListener("end", () => {
+            bridge.xrSession = null;
+            bridge.xrRefSpace = null;
+            bridge.hasPose = false;
+            bridge.trackingState = isMobile ? 2 : 0;
+            bridge.updateHud();
+            if (isMobile) {
+              thumbZone.style.display = "flex";
+              startImuFallback();
+            }
+          });
+
+          bridge.trackingState = 1;
+          bridge.recenterRequested = true;
+          bridge.updateHud();
+          session.requestAnimationFrame(onXRFrame);
+          return true;
+        } catch (err) {
+          console.warn("WebXR start failed, falling back to IMU:", err);
+          return false;
+        }
+      }
+
       // --- UI Actions ---
       btnPassthrough.addEventListener("click", () => {
         bridge.setPassthrough(!bridge.passthrough);
@@ -544,9 +646,9 @@
         bridge.recenterRequested = true;
       });
 
-      btnEnterAr.addEventListener("click", () => {
-        if (arSupported && unityInstance && unityInstance.Module && unityInstance.Module.WebXR) {
-          unityInstance.Module.WebXR.toggleAR();
+      btnExitAr.addEventListener("click", async () => {
+        if (bridge.xrSession) {
+          await bridge.xrSession.end().catch(() => {});
         }
       });
 
@@ -556,13 +658,15 @@
         hudTop.style.display = "flex";
         hudHint.style.display = "block";
 
-        if (arSupported && unityInstance && unityInstance.Module && unityInstance.Module.WebXR) {
-          hudHint.textContent = "Double-tap: Passthrough | 2-finger tap: Recenter";
-          bridge.updateHud();
-          unityInstance.Module.WebXR.toggleAR();
-        } else if (isMobile) {
-          thumbZone.style.display = "flex";
-          await startImuFallback();
+        if (isMobile) {
+          const xrOk = await tryStartWebXR();
+          if (!xrOk) {
+            thumbZone.style.display = "flex";
+            await startImuFallback();
+          } else {
+            thumbZone.style.display = "flex";
+            hudHint.textContent = "Walk physically or use thumbstick";
+          }
         } else {
           bridge.trackingState = 0;
           hudHint.textContent = "WASD: Walk | Drag: Look | R: Recenter | P: Passthrough";
@@ -570,7 +674,7 @@
         }
       });
 
-      // --- Unity WebGL 2 Boot (with WebXR Polyfill Hook) ---
+      // --- Unity WebGL 2 Boot ---
       const buildUrl = "Build";
       const loaderUrl = buildUrl + "/V1.loader.js";
       const config = {
@@ -582,11 +686,11 @@
         companyName: "DefaultCompany",
         productName: "VR_Walkthrough",
         productVersion: "0.1.0",
-        devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2),
+        devicePixelRatio: isMobile ? Math.min(window.devicePixelRatio || 1, 1.5) : Math.min(window.devicePixelRatio || 1, 2),
         webglContextAttributes: {
           alpha: true,
           premultipliedAlpha: true,
-          antialias: true,
+          antialias: false,
           preserveDrawingBuffer: false,
           powerPreference: "high-performance"
         }
@@ -597,10 +701,9 @@
       script.onload = () => {
         createUnityInstance(unityCanvas, config, (progress) => {
           loadingFill.style.width = Math.round(progress * 100) + "%";
-        }).then((instance) => {
-          unityInstance = instance;
+        }).then(() => {
           statusLine.textContent = "Ready";
-          updateStartButtonLabel();
+          startBtn.textContent = isMobile ? "Enter AR Walkthrough" : "Start Desktop Preview";
           startBtn.style.display = "block";
         }).catch((msg) => {
           statusLine.textContent = "Load error: " + msg;
